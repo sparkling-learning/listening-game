@@ -332,6 +332,60 @@ table.stats th,table.stats td{border-bottom:2px solid #e2e8f0;padding:8px 6px;te
   function pdata() { var p = curProfile(); if (!p) return { units: {} }; DB.data[p.id] = DB.data[p.id] || { units: {} }; DB.data[p.id].units = DB.data[p.id].units || {}; return DB.data[p.id]; }
   function udata(uid) { var d = pdata(); d.units[uid] = d.units[uid] || { best: 0, bestStars: 0, attempts: 0, items: {}, plays: 0, slow: 0 }; return d.units[uid]; }
 
+  // ---------- sets A / B and repeated-question shuffling ----------
+  // UNIT.items = set A (original). UNIT.setB = set B (new questions), when present.
+  function hasSets() { return !!(UNIT && UNIT.setB && UNIT.setB.length); }
+  function setItems(k) { return (k === 'B' && hasSets()) ? UNIT.setB : UNIT.items; }
+  function SITEMS() { return (SESSION && SESSION.items) ? SESSION.items : UNIT.items; }
+  function setLabel(k) { return k === 'B' ? 'B 組' : 'A 組'; }
+  // Old progress (before sets existed): any finished A-set question, or any attempt, means set A was played.
+  function setInfo(uid) {
+    var ud = udata(uid);
+    if (!ud.sets) {
+      ud.sets = { played: {}, seen: {} };
+      var aPlayed = (ud.attempts || 0) > 0;
+      Object.keys(ud.items || {}).forEach(function (k) { if (!/bq/.test(k) && ud.items[k] && ud.items[k].done) { ud.sets.seen[k] = 1; aPlayed = true; } });
+      if (aPlayed) ud.sets.played.A = 1;
+    }
+    ud.sets.played = ud.sets.played || {}; ud.sets.seen = ud.sets.seen || {};
+    return ud.sets;
+  }
+  // Prefer a set this child has not played yet in this unit; otherwise choose randomly.
+  function chooseSet(uid) {
+    if (!hasSets()) return 'A';
+    var si = setInfo(uid);
+    var unplayed = ['A', 'B'].filter(function (k) { return !si.played[k]; });
+    return unplayed.length ? pick(unplayed) : pick(['A', 'B']);
+  }
+  function shuffledIdx(n) {
+    var a = []; for (var i = 0; i < n; i++) a.push(i);
+    for (var i = n - 1; i > 0; i--) { var j = Math.floor(Math.random() * (i + 1)); var t = a[i]; a[i] = a[j]; a[j] = t; }
+    var same = a.every(function (v, i) { return v === i; });
+    if (same && n > 1) { a.push(a.shift()); } // never show the original order again
+    return a;
+  }
+  // Returns a copy of the item with answer choices in a new random order; the correct answer is remapped.
+  function shuffleChoices(orig) {
+    var it = JSON.parse(JSON.stringify(orig));
+    if (orig.type === 'mc') {
+      var p = shuffledIdx(orig.options.length);          // p[display position] = original index
+      it.options = p.map(function (k) { return orig.options[k]; });
+      it.answer = p.indexOf(orig.answer);
+      it.shuffled = true;
+    } else if (orig.type === 'order') {
+      var q = shuffledIdx(orig.tiles.length);
+      it.tiles = q.map(function (k) { return orig.tiles[k]; });
+      it.answer = orig.answer.map(function (k) { return q.indexOf(k); });
+      it.shuffled = true;
+    } else if (orig.type === 'match') {
+      var r = shuffledIdx(orig.right.length);
+      it.right = r.map(function (k) { return orig.right[k]; });
+      it.answer = orig.answer.map(function (k) { return r.indexOf(k); });
+      it.shuffled = true;
+    }
+    return it; // tf / fill: no choice positions
+  }
+
   // ---------- utils ----------
   function esc(s) { return String(s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
   function pick(a) { return a[Math.floor(Math.random() * a.length)]; }
@@ -606,11 +660,15 @@ table.stats th,table.stats td{border-bottom:2px solid #e2e8f0;padding:8px 6px;te
     h += '<div class="units">';
     UNITS.forEach(function (u) {
       var d = (pdata().units || {})[u.id] || {};
-      var done = d.items ? Object.keys(d.items).filter(function (k) { return d.items[k].done; }).length : 0;
+      var doneKeys = d.items ? Object.keys(d.items).filter(function (k) { return d.items[k].done; }) : [];
+      var done = doneKeys.filter(function (k) { return !/bq/.test(k); }).length;
+      var doneB = doneKeys.filter(function (k) { return /bq/.test(k); }).length;
+      var twoSets = !!(d.sets || doneB);
+      var progDone = twoSets ? done + doneB : done, progTotal = twoSets ? u.count * 2 : u.count;
       h += '<a class="ucard" style="--c:' + u.color + '" href="' + u.file + '"><div class="uhead"><span class="uicon">' + u.icon + '</span><div><h3>單元' + ['一','二','三','四'][u.num - 1] + '　' + esc(u.title) + '</h3><div class="en">' + esc(u.en) + '</div></div></div>';
       h += '<ul>' + u.points.map(function (p) { return '<li>' + esc(p) + '</li>'; }).join('') + '</ul>';
       h += '<div>' + starStr(d.bestStars || 0) + ' <span class="small muted">' + (d.attempts ? '最佳：' + d.best + ' / ' + u.count : '未開始') + '　·　共 ' + u.count + ' 題</span></div>';
-      h += '<div class="prog"><div style="width:' + Math.round(done / u.count * 100) + '%"></div></div><div class="small muted">已完成 ' + done + ' / ' + u.count + ' 題</div></a>';
+      h += '<div class="prog"><div style="width:' + Math.min(100, Math.round(progDone / progTotal * 100)) + '%"></div></div><div class="small muted">' + (twoSets ? '已完成 A 組 ' + done + ' / ' + u.count + ' 題　·　B 組 ' + doneB + ' / ' + u.count + ' 題' : '已完成 ' + done + ' / ' + u.count + ' 題') + '</div></a>';
     });
     h += '</div><div class="card" style="margin-top:14px"><div class="row" style="justify-content:space-between"><div><b>📊 我的學習記錄</b><div class="small muted">睇吓自己每個單元做得點，邊種技巧要多啲練習。</div></div><button class="btn btn-blue" id="stats">睇記錄</button></div><div id="statbox" class="hidden"></div></div>';
     h += renderAlbumCard();
@@ -641,6 +699,10 @@ table.stats th,table.stats td{border-bottom:2px solid #e2e8f0;padding:8px 6px;te
     h += '<div class="card"><div class="muted">' + esc(u.en) + '　·　' + esc(u.subtitle) + '</div>';
     h += '<div class="tip"><h3>💡 ' + u.tip.title + '</h3><ul>' + u.tip.points.map(function (p) { return '<li>' + p + '</li>'; }).join('') + '</ul></div>';
     h += '<div class="levels">' + lv + '</div>';
+    if (hasSets()) {
+      var sp = setInfo(u.id).played;
+      h += '<p class="small muted">🎲 本單元有 <b>A 組</b> 同 <b>B 組</b> 兩組題目，每組 ' + u.items.length + ' 題。每次開始練習會隨機出一組，盡量先出未做過嗰組。再見到做過嘅題目時，答案次序會重新排。<br>已玩過：' + (sp.A ? 'A 組 ' : '') + (sp.B ? 'B 組' : '') + ((sp.A || sp.B) ? '' : '（未有）') + '</p>';
+    }
     h += '<p style="font-size:18px">📌 用法：撳 <b>▶️ 播放</b> 聽兩個人嘅對話 → 答題 → 撳 <b>✅ 提交答案</b>。答完會即刻知道啱唔啱，仲可以睇對話文字稿。聽唔清楚可以 <b>🔁 再聽</b> 或者用 <b>🐢 慢速</b>。</p>';
     if (d.attempts) h += '<p>上次最佳成績：<b>' + d.best + ' / ' + u.items.length + '</b>　' + starStr(d.bestStars || 0) + '</p>';
     h += '<div class="row" style="justify-content:center;margin-top:10px"><button class="btn btn-orange" id="go" style="font-size:24px;padding:16px 36px">▶ 開始練習</button></div></div></div>';
@@ -649,11 +711,13 @@ table.stats th,table.stats td{border-bottom:2px solid #e2e8f0;padding:8px 6px;te
     document.getElementById('go').onclick = function () { startSession(); };
   }
   function startSession() {
-    SESSION = { idx: 0, score: 0, results: [], item: null, plays: 0, answered: false, tries: 0, state: null, firstTryOk: null };
+    var k = chooseSet(UNIT.id);
+    if (hasSets()) { var si = setInfo(UNIT.id); si.played[k] = (si.played[k] || 0) + 1; save(DB); }
+    SESSION = { idx: 0, score: 0, results: [], item: null, plays: 0, answered: false, tries: 0, state: null, firstTryOk: null, set: k, items: setItems(k), views: {} };
     renderQuestion();
   }
   function dots() {
-    return '<div class="dots">' + UNIT.items.map(function (it, i) {
+    return '<div class="dots">' + SITEMS().map(function (it, i) {
       var c = 'dot'; var r = SESSION.results[i];
       if (r) c += r.ok ? ' ok' : ' bad'; else if (i === SESSION.idx) c += ' cur';
       return '<span class="' + c + '"></span>';
@@ -661,11 +725,20 @@ table.stats th,table.stats td{border-bottom:2px solid #e2e8f0;padding:8px 6px;te
   }
   function renderQuestion() {
     stopAudio();
-    var u = UNIT, it = u.items[SESSION.idx];
+    var u = UNIT, it = SITEMS()[SESSION.idx];
+    // A question this child has seen before is shown with its answer choices in a new random order.
+    if (!SESSION.views[SESSION.idx]) {
+      var si = setInfo(UNIT.id);
+      var repeated = !!si.seen[it.id];
+      SESSION.views[SESSION.idx] = { repeated: repeated, item: repeated ? shuffleChoices(it) : it };
+      si.seen[it.id] = (si.seen[it.id] || 0) + 1; save(DB);
+    }
+    it = SESSION.views[SESSION.idx].item;
+    SESSION.repeated = SESSION.views[SESSION.idx].repeated;
     SESSION.item = it; SESSION.plays = 0; SESSION.answered = false; SESSION.tries = 0; SESSION.firstTryOk = null;
     SESSION.state = initState(it);
     var h = '<div class="wrap">' + topbar(u.icon + ' 單元' + ['一','二','三','四'][u.num - 1] + '　' + esc(u.title), '目錄.html');
-    h += '<div class="card"><div class="qhead"><span class="qtag">第 ' + (SESSION.idx + 1) + ' 題／共 ' + u.items.length + ' 題　·　' + levelName(it.level) + '　·　' + typeName(it.type) + '</span>' + dots() + '</div>';
+    h += '<div class="card"><div class="qhead"><span class="qtag">第 ' + (SESSION.idx + 1) + ' 題／共 ' + u.items.length + ' 題　·　' + levelName(it.level) + '　·　' + typeName(it.type) + (hasSets() ? '　·　' + setLabel(SESSION.set) : '') + '</span>' + dots() + '</div>';
     h += '<div class="qtop"><div class="qaudio">';
     h += '<div class="playbar"><button class="btn btn-orange play" id="play">▶️ 播放</button><button class="btn btn-white" id="replay">🔁 再聽</button><button class="btn btn-white" id="slow">🐢 慢速</button><span class="pcount" id="pcount">未播放</span></div>';
     h += '<div id="audiowarn" class="audiowarn hidden">未能播放聲音。請檢查音量，或者再撳一次「播放」。</div>';
@@ -833,10 +906,10 @@ table.stats th,table.stats td{border-bottom:2px solid #e2e8f0;padding:8px 6px;te
     fb.innerHTML = '<div class="fb ' + (ok ? 'ok' : 'bad') + '"><h3>' + (ok ? pick(PRAISE) : pick(REVEAL)) + '</h3>' + partial + correctLine + '<div class="ex">💡 ' + esc(it.explain) + '</div>' + transcriptHtml(it) + '</div>';
     document.getElementById('tplay').onclick = function () { playClip(false); };
     document.getElementById('tslow').onclick = function () { playClip(true); };
-    var last = SESSION.idx === UNIT.items.length - 1;
+    var last = SESSION.idx === SITEMS().length - 1;
     document.getElementById('actions').innerHTML = '<button class="btn btn-green" id="next">' + (last ? '🏁 睇成績' : '下一題 →') + '</button>';
     document.getElementById('next').onclick = function () { if (last) renderResult(); else { SESSION.idx++; renderQuestion(); } };
-    document.querySelector('.qhead').innerHTML = '<span class="qtag">第 ' + (SESSION.idx + 1) + ' 題／共 ' + UNIT.items.length + ' 題　·　' + levelName(it.level) + '　·　' + typeName(it.type) + '</span>' + dots();
+    document.querySelector('.qhead').innerHTML = '<span class="qtag">第 ' + (SESSION.idx + 1) + ' 題／共 ' + UNIT.items.length + ' 題　·　' + levelName(it.level) + '　·　' + typeName(it.type) + (hasSets() ? '　·　' + setLabel(SESSION.set) : '') + '</span>' + dots();
     fb.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
   function correctText(it) {
@@ -850,13 +923,14 @@ table.stats th,table.stats td{border-bottom:2px solid #e2e8f0;padding:8px 6px;te
   }
   function renderResult() {
     stopAudio();
-    var u = UNIT, total = u.items.length, score = SESSION.score, st = starsFor(score, total);
+    var u = UNIT, total = SITEMS().length, score = SESSION.score, st = starsFor(score, total);
     var ud = udata(u.id); ud.attempts++; ud.best = Math.max(ud.best || 0, score); ud.bestStars = Math.max(ud.bestStars || 0, st); save(DB);
     var msg = st === 3 ? '🏆 非常出色！你已經掌握咗呢個技巧！' : st === 2 ? '🎉 做得好好！再練多次就更叻！' : st === 1 ? '💪 有進步！睇返錯咗嘅題目同文字稿，再試一次啦！' : '🌱 好開始！每一次練習都會進步，再聽多次技巧提示，然後再試啦！';
     var firstOk = SESSION.results.filter(function (r) { return r && r.first; }).length;
     var h = '<div class="wrap">' + topbar(u.icon + ' 單元' + ['一','二','三','四'][u.num - 1] + '　' + esc(u.title), '目錄.html');
     h += '<div class="card" style="text-align:center"><h2>🏁 單元完成！</h2><div class="score-big">' + score + ' / ' + total + '</div><div>' + starStr(st) + '</div><p style="font-size:22px;font-weight:700">' + msg + '</p><p class="muted">第一次作答就啱：' + firstOk + ' / ' + total + ' 題</p>';
-    h += '<div class="result-list">' + u.items.map(function (it, i) { var r = SESSION.results[i] || {}; return '<div class="' + (r.ok ? 'ok' : 'bad') + '">' + (r.ok ? '✅' : '🔁') + ' 第 ' + (i + 1) + ' 題<br><span class="small">' + esc(it.skill) + '</span></div>'; }).join('') + '</div>';
+    if (hasSets()) h += '<p class="muted">今次做咗 <b>' + setLabel(SESSION.set) + '</b></p>';
+    h += '<div class="result-list">' + SITEMS().map(function (it, i) { var r = SESSION.results[i] || {}; return '<div class="' + (r.ok ? 'ok' : 'bad') + '">' + (r.ok ? '✅' : '🔁') + ' 第 ' + (i + 1) + ' 題<br><span class="small">' + esc(it.skill) + '</span></div>'; }).join('') + '</div>';
     var nx = UNITS.find(function (x) { return x.num === u.num + 1; });
     var gate = null;
     if (SR) { var cid = sharedChildId(); gate = SR.noteGamePlayed(cid); }
@@ -870,7 +944,7 @@ table.stats th,table.stats td{border-bottom:2px solid #e2e8f0;padding:8px 6px;te
     if (oc) oc.onclick = function () { renderChestScreen(function () { renderResult(); }); };
   }
   // test hooks (used by automated QA only)
-  window.__P6L = { session: function () { return SESSION; }, unit: UNIT, player: player, db: function () { return DB; }, softEqual: softEqual, checkBlank: checkBlank, SR: function () { return SR; }, sharedChildId: sharedChildId, renderChestScreen: renderChestScreen, renderAlbumCard: renderAlbumCard, renderQuestion: function () { renderQuestion(); }, renderResult: renderResult };
+  window.__P6L = { chooseSet: chooseSet, setInfo: setInfo, shuffleChoices: shuffleChoices, session: function () { return SESSION; }, unit: UNIT, player: player, db: function () { return DB; }, softEqual: softEqual, checkBlank: checkBlank, SR: function () { return SR; }, sharedChildId: sharedChildId, renderChestScreen: renderChestScreen, renderAlbumCard: renderAlbumCard, renderQuestion: function () { renderQuestion(); }, renderResult: renderResult };
 
   if (UNIT) ensureLogin(renderIntro); else ensureLogin(renderHub);
 })();
